@@ -150,6 +150,9 @@ uint16_t mu3_io_get_api_version(void)
 
 HRESULT mu3_io_init(void)
 {
+    static LONG logged;
+    if (InterlockedExchange(&logged, 1) == 0)
+        OutputDebugStringA("[mu3io-io4] Powered by SimDevices - sim.bysb.net\n");
     return S_OK;
 }
 
