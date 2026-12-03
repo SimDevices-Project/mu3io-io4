@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.16)
+project(mu3io_io4 LANGUAGES C)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Build for 64-bit Windows.")
+endif()
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+add_compile_definitions(_WIN32_WINNT=0x0601)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    add_compile_options(-Wall -Wextra -Werror)
+endif()
+
+add_library(mu3io-io4 SHARED mu3io.c io4_hid.c io4_protocol.c)
+target_link_libraries(mu3io-io4 PRIVATE hid cfgmgr32)
+set_target_properties(mu3io-io4 PROPERTIES PREFIX "")
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_protocol tests/test_protocol.c io4_protocol.c)
+    target_include_directories(test_protocol PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME protocol COMMAND test_protocol)
+
+    add_executable(test_bridge tests/test_bridge.c mu3io.c io4_protocol.c)
+    target_include_directories(test_bridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME bridge COMMAND test_bridge $<TARGET_FILE:mu3io-io4>)
+
+    add_executable(test_discovery tests/test_discovery.c io4_protocol.c)
+    target_include_directories(test_discovery PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME discovery COMMAND test_discovery)
+endif()
