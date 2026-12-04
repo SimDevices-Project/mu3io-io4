@@ -9,7 +9,7 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 
-enum behavior { WRONG_PID, WRONG_REPORT_ID, SILENT, WAKE_ON_SAMPLE, ONE_FRAME, STREAMING };
+enum behavior { WRONG_PID, WRONG_REPORT_ID, ACCESS_DENIED, SILENT, WAKE_ON_SAMPLE, ONE_FRAME, STREAMING };
 struct candidate {
     const WCHAR *path;
     enum behavior behavior;
@@ -26,10 +26,25 @@ static struct candidate candidates[] = {
 };
 static size_t first_candidate;
 static struct candidate *current;
+static struct candidate *unnamed_output;
+static UCHAR value_report_id = 0x10;
+static NTSTATUS value_status = HIDP_STATUS_SUCCESS;
 static HANDLE file;
 static BOOL first_read;
 static OVERLAPPED *pending;
 static uint8_t *pending_buffer;
+static unsigned summaries;
+static char last_summary[1024];
+
+static void capture_debug_line(const char *line)
+{
+    if (!strstr(line, "[mu3io-io4] discovery:")) return;
+    size_t length = strcspn(line, "\r\n");
+    CHECK(length < sizeof(last_summary) && strspn(line + length, "\r\n") == strlen(line + length));
+    memcpy(last_summary, line, length);
+    last_summary[length] = 0;
+    ++summaries;
+}
 
 static ULONG path_chars(void)
 {
@@ -60,6 +75,10 @@ static HANDLE open_path(const WCHAR *path)
         if (!wcscmp(path, candidates[i].path)) {
             current = &candidates[i];
             ++current->opens;
+            if (current->behavior == ACCESS_DENIED) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return INVALID_HANDLE_VALUE;
+            }
             first_read = TRUE;
             file = CreateEventW(NULL, TRUE, FALSE, NULL);
             CHECK(file);
@@ -82,15 +101,33 @@ static NTSTATUS capabilities(HIDP_CAPS *caps)
     memset(caps, 0, sizeof(*caps));
     caps->InputReportByteLength = current->input_size;
     caps->OutputReportByteLength = current->output_size;
+    caps->NumberOutputValueCaps = current == unnamed_output ? 1 : 0;
     return HIDP_STATUS_SUCCESS;
 }
 
-static NTSTATUS initialize_report(HIDP_REPORT_TYPE type, UCHAR id, ULONG length)
+static NTSTATUS initialize_report(HIDP_REPORT_TYPE type, UCHAR id, PHIDP_PREPARSED_DATA data,
+                                  PCHAR buffer, ULONG length)
 {
+    CHECK(data == (PHIDP_PREPARSED_DATA)current && buffer);
     CHECK(type == HidP_Input ? (id == 1 && length == current->input_size) :
           (type == HidP_Output && id == 0x10 && length == current->output_size));
+    if (type == HidP_Output && current == unnamed_output)
+        return HIDP_STATUS_REPORT_DOES_NOT_EXIST;
     return current->behavior == WRONG_REPORT_ID && type == HidP_Output
         ? HIDP_STATUS_INCOMPATIBLE_REPORT_ID : HIDP_STATUS_SUCCESS;
+}
+
+static NTSTATUS output_values(HIDP_REPORT_TYPE type, PHIDP_VALUE_CAPS caps,
+                              PUSHORT count, PHIDP_PREPARSED_DATA data)
+{
+    CHECK(type == HidP_Output && data == (PHIDP_PREPARSED_DATA)unnamed_output && *count >= 1);
+    if (value_status != HIDP_STATUS_SUCCESS) return value_status;
+    memset(caps, 0, sizeof(*caps));
+    caps->ReportID = value_report_id;
+    caps->BitSize = 8;
+    caps->ReportCount = 63;
+    *count = 1;
+    return HIDP_STATUS_SUCCESS;
 }
 
 static void fill_input(uint8_t *buffer)
@@ -157,14 +194,16 @@ static BOOL cancel_pending(HANDLE h)
 #define CM_Get_Device_Interface_ListW(guid, device, out, chars, flags) list_paths(out, chars)
 #define CreateFileW(path, access, share, sa, mode, flags, template) open_path(path)
 #define HidD_GetAttributes attributes
-#define HidD_GetPreparsedData(handle, data) ((*(data) = (PHIDP_PREPARSED_DATA)current) != NULL)
+#define HidD_GetPreparsedData(handle, data) ((handle) == file && (*(data) = (PHIDP_PREPARSED_DATA)current) != NULL)
 #define HidP_GetCaps(data, caps) capabilities(caps)
-#define HidP_InitializeReportForID(type, id, data, buffer, count) initialize_report(type, id, count)
+#define HidP_InitializeReportForID initialize_report
+#define HidP_GetValueCaps output_values
 #define HidD_FreePreparsedData(data) ((void)(data))
 #define ReadFile read_report
 #define WriteFile write_report
 #define GetOverlappedResult(handle, ov, bytes, wait) ((*(bytes) = (DWORD)(ov)->InternalHigh), TRUE)
 #define CancelIoEx(handle, ov) cancel_pending(handle)
+#define OutputDebugStringA capture_debug_line
 #include "../io4_hid.c"
 
 /* The worker closes a stalled device and calls open again without going idle. */
@@ -197,6 +236,92 @@ static void check_reconnect_selection(void)
     CHECK(io4_hid_idle());
 }
 
+static void expect_failed_scan(const char *stage, const char *detail)
+{
+    uint8_t frame[64];
+    unsigned before = summaries;
+    CHECK(io4_hid_open(NULL, frame) == NULL);
+    CHECK(summaries == before + 1);
+    CHECK(strstr(last_summary, stage) && strstr(last_summary, detail));
+}
+
+static void check_discovery_logs(void)
+{
+    uint8_t frame[64];
+    first_candidate = ARRAYSIZE(candidates);
+    expect_failed_scan("stage=no matching VID/PID", "hid=0");
+    CHECK(strstr(last_summary, "vidpid=0"));
+
+    first_candidate = ARRAYSIZE(candidates) - 1;
+    struct candidate *only = &candidates[first_candidate];
+    const WCHAR *target_path = only->path;
+    only->path = candidates[0].path; /* Windows sees HID, but its PID differs. */
+    expect_failed_scan("stage=no matching VID/PID", "hid=1");
+    CHECK(strstr(last_summary, "vidpid=0"));
+
+    only->path = target_path;
+    only->behavior = ACCESS_DENIED;
+    expect_failed_scan("stage=open", "open_error=5");
+    unsigned before = summaries;
+    CHECK(io4_hid_open(NULL, frame) == NULL && summaries == before);
+    only->behavior = STREAMING;
+    io4_hid *d = io4_hid_open(NULL, frame);
+    CHECK(d);
+    io4_hid_close(d);
+    only->behavior = ACCESS_DENIED;
+    expect_failed_scan("stage=open", "open_error=5"); /* Success reset the deduplication. */
+
+    only->behavior = WRONG_REPORT_ID;
+    expect_failed_scan("stage=report", "vidpid=1");
+    first_candidate--; /* A sibling collection denies access during the same scan. */
+    candidates[first_candidate].behavior = ACCESS_DENIED;
+    only->behavior = SILENT;
+    only->writes = 0;
+    expect_failed_scan("stage=first input timeout", "open_error=5");
+    CHECK(only->writes == 2 && io4_hid_idle());
+}
+
+static void check_unnamed_output(void)
+{
+    uint8_t first[64];
+    first_candidate = 4;
+    unnamed_output = &candidates[4];
+    unnamed_output->behavior = candidates[5].behavior = STREAMING;
+    unsigned writes = unnamed_output->writes;
+    unsigned other_opens = candidates[5].opens;
+    io4_hid *d = io4_hid_open(NULL, first);
+    CHECK(d && first[0] == 1 && first[1] == 4);
+    CHECK(unnamed_output->writes == writes && candidates[5].opens == other_opens);
+    io4_hid_close(d);
+    CHECK(io4_hid_idle());
+
+    unsigned reads = unnamed_output->reads;
+    value_report_id = 0x11;
+    d = io4_hid_open(NULL, first);
+    CHECK(d && first[0] == 1 && first[1] == 5);
+    CHECK(unnamed_output->reads == reads && unnamed_output->writes == writes);
+    io4_hid_close(d);
+    CHECK(io4_hid_idle());
+
+    value_report_id = 0x10;
+    value_status = HIDP_STATUS_INVALID_PREPARSED_DATA;
+    d = io4_hid_open(NULL, first);
+    CHECK(d && first[0] == 1 && first[1] == 5);
+    CHECK(unnamed_output->reads == reads && unnamed_output->writes == writes);
+    io4_hid_close(d);
+    CHECK(io4_hid_idle());
+
+    value_status = HIDP_STATUS_SUCCESS;
+    unnamed_output->behavior = WAKE_ON_SAMPLE;
+    unnamed_output->writes = 0;
+    d = io4_hid_open(NULL, first);
+    CHECK(d && first[0] == 1 && first[1] == 4);
+    CHECK(unnamed_output->writes == 2); /* Only the normal wake commands reach the board. */
+    io4_hid_close(d);
+    CHECK(io4_hid_idle());
+    unnamed_output = NULL;
+}
+
 int main(void)
 {
     uint8_t first[64];
@@ -204,7 +329,7 @@ int main(void)
     CHECK(d && first[0] == 1 && first[1] == 4);
     CHECK(candidates[0].opens == 0);
     CHECK(candidates[1].opens == 1 && candidates[1].reads == 0);
-    CHECK(candidates[2].opens == 1 && candidates[2].reads == 0);
+    CHECK(candidates[2].opens == 1 && candidates[2].reads == 0 && candidates[2].writes == 0);
     CHECK(candidates[3].writes == 2 && candidates[3].cancels == 1);
     CHECK(candidates[4].writes == 2 && candidates[5].opens == 0);
     io4_hid_close(d);
@@ -219,6 +344,8 @@ int main(void)
     io4_hid_close(d);
     CHECK(io4_hid_idle());
     check_reconnect_selection();
-    puts("PASS discovery filters, unresponsive candidate, wakeup, MI/COL, report sizes and reconnect rotation");
+    check_discovery_logs();
+    check_unnamed_output();
+    puts("PASS discovery filters, wakeup, report sizes, reconnect rotation and failure diagnostics");
     return 0;
 }

@@ -4,12 +4,14 @@
 
 #include <limits.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 
 enum {
     COIN_BUTTON = 0x04,
     RECONNECT_MS = 300,
     READ_WAIT_MS = 20,
+    GPIO_REFRESH_MS = 500,
     STALE_INPUT_MS = 750,
     IDLE_POLL_MS = 3000
 };
@@ -48,19 +50,48 @@ static bool accept_input(const uint8_t *report, bool first)
     return true;
 }
 
-static bool update_gpio(io4_hid *device, uint8_t *sent, bool *sent_once)
+#ifdef MU3IO_TRACE_LEDS
+static void trace_gpio(const char *stage, const uint8_t *report)
 {
+    char line[96];
+    snprintf(line, sizeof(line), "[mu3io-io4] board 1: GPIO %s %02X %02X %02X\n",
+             stage, report[2], report[3], report[4]);
+    OutputDebugStringA(line);
+}
+#endif
+
+static bool update_gpio(io4_hid *device, uint8_t *sent, ULONGLONG *last_write)
+{
+    static bool logged_lit, logged_error;
     uint8_t desired[IO4_REPORT_SIZE];
     AcquireSRWLockShared(&lock);
-    bool send = have_gpio && (!*sent_once || memcmp(sent, requested_gpio, sizeof(desired)) != 0);
+    /* A board's startup or wake animation can overwrite a steady game color. */
+    bool changed = have_gpio && (!*last_write || memcmp(sent, requested_gpio, sizeof(desired)) != 0);
+    bool send = changed || (have_gpio && GetTickCount64() - *last_write >= GPIO_REFRESH_MS);
     if (send)
         memcpy(desired, requested_gpio, sizeof(desired));
     ReleaseSRWLockShared(&lock);
     if (send) {
-        if (!io4_hid_write(device, desired, 100))
+        if (!io4_hid_write(device, desired, 100)) {
+            if (!logged_error) {
+                char line[96];
+                snprintf(line, sizeof(line), "[mu3io-io4] board 1: GPIO write failed (Win32 %lu)\n",
+                         GetLastError());
+                OutputDebugStringA(line);
+                logged_error = true;
+            }
             return false;
+        }
+        logged_error = false;
+#ifdef MU3IO_TRACE_LEDS
+        if (changed) trace_gpio("written", desired);
+#endif
+        if (!logged_lit && (desired[2] || desired[3] || desired[4])) {
+            OutputDebugStringA("[mu3io-io4] board 1: nonzero GPIO written\n");
+            logged_lit = true;
+        }
         memcpy(sent, desired, sizeof(desired));
-        *sent_once = true;
+        *last_write = GetTickCount64();
     }
     return true;
 }
@@ -70,7 +101,8 @@ static DWORD WINAPI run_io(void *module)
     io4_hid *device = NULL;
     uint8_t report[IO4_REPORT_SIZE], sent[IO4_REPORT_SIZE];
     ULONGLONG last_report = 0;
-    bool sent_once = false;
+    ULONGLONG last_write = 0;
+    bool retrying = false;
     for (;;) {
         AcquireSRWLockExclusive(&lock);
         if (GetTickCount64() - last_poll >= IDLE_POLL_MS) {
@@ -95,31 +127,36 @@ static DWORD WINAPI run_io(void *module)
         }
         ReleaseSRWLockExclusive(&lock);
 
-        if (!device) {
+        bool opening = device == NULL;
+        if (opening) {
             device = io4_hid_open(NULL, report);
             if (!device) {
                 Sleep(RECONNECT_MS);
                 continue;
             }
-            sent_once = false;
-            if (accept_input(report, true)) {
+            last_write = 0;
+            if (accept_input(report, true))
                 last_report = GetTickCount64();
-                OutputDebugStringA("[mu3io-io4] physical IO4 connected\n");
-            }
         }
         int result = io4_hid_read(device, report, READ_WAIT_MS);
         if (result > 0 && accept_input(report, false))
             last_report = GetTickCount64();
         if (result >= 0 && GetTickCount64() - last_report < STALE_INPUT_MS &&
-            update_gpio(device, sent, &sent_once))
+            update_gpio(device, sent, &last_write)) {
+            if (opening)
+                OutputDebugStringA("[mu3io-io4] physical IO4 connected\n");
+            retrying = false;
             continue;
+        }
 
         AcquireSRWLockExclusive(&lock);
         neutralize();
         ReleaseSRWLockExclusive(&lock);
         io4_hid_close(device);
         device = NULL;
-        OutputDebugStringA("[mu3io-io4] physical IO4 disconnected; searching again\n");
+        if (!retrying)
+            OutputDebugStringA("[mu3io-io4] physical IO4 disconnected; searching again\n");
+        retrying = true;
         Sleep(RECONNECT_MS);
     }
     FreeLibraryAndExitThread((HMODULE)module, 0);
@@ -151,8 +188,12 @@ uint16_t mu3_io_get_api_version(void)
 HRESULT mu3_io_init(void)
 {
     static LONG logged;
-    if (InterlockedExchange(&logged, 1) == 0)
+    if (InterlockedExchange(&logged, 1) == 0) {
         OutputDebugStringA("[mu3io-io4] Powered by SimDevices - sim.bysb.net\n");
+#ifdef MU3IO_TRACE_LEDS
+        OutputDebugStringA("[mu3io-io4] board 1: GPIO trace enabled\n");
+#endif
+    }
     return S_OK;
 }
 
@@ -206,8 +247,14 @@ void mu3_io_led_set_colors(uint8_t board, uint8_t *rgb)
 {
     if (board != 1 || !rgb)
         return;
+    uint8_t report[IO4_REPORT_SIZE];
+    io4_gpio_report(report, rgb);
     AcquireSRWLockExclusive(&lock);
-    io4_gpio_report(requested_gpio, rgb);
+#ifdef MU3IO_TRACE_LEDS
+    if (!have_gpio || memcmp(requested_gpio, report, sizeof(report)) != 0)
+        trace_gpio("requested", report);
+#endif
+    memcpy(requested_gpio, report, sizeof(report));
     have_gpio = true;
     ReleaseSRWLockExclusive(&lock);
 }

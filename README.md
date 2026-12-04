@@ -25,6 +25,12 @@
 
 使用 `inject -d` 启动时，看到 `[mu3io-io4] physical IO4 connected` 表示已从实体手台收到 IO4 输入报告。
 
+如果只看到 `looking for physical IO4`，请查看之后的 `[mu3io-io4] discovery:` 一行。`vidpid` 是匹配的接口数，`stage` 是枚举中走到的最远步骤。比如 `stage=first input timeout` 表示已尝试唤醒设备，仍在等待第一帧有效输入。相同结果只打印一次。
+
+正式版记录连接、断线和写入故障。每个进程首次成功写出非零主键灯状态时打印一次 `nonzero GPIO written`。正常切灯和每 500 毫秒的灯态补发保持静默。
+
+排查六个主键灯时，可下载 Release 中单独的 `led-trace` 诊断包，退出游戏和 amdaemon 后用包内同名 DLL 替换。启动后应看到 `GPIO trace enabled`。灯态变化时，`GPIO requested` 显示游戏请求的三个 GPIO 字节，`GPIO written` 显示 Windows 成功写出的字节。全灭为 `00 00 00`，只点亮左 A 红灯为 `80 00 00`。排查结束后换回正式版即可。
+
 ## 编译与测试
 
 在有 CMake、Ninja 和 x64 MinGW-w64 的 Windows 环境中运行：

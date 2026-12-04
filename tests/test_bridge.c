@@ -17,7 +17,7 @@ static struct io4_hid board;
 static SRWLOCK bus = SRWLOCK_INIT;
 static enum connection connection;
 static uint8_t input[64], output[64];
-static LONG opens, writes;
+static LONG opens, writes, failures_left;
 
 static void physical(enum connection state, uint16_t adc, uint8_t coins)
 {
@@ -61,6 +61,11 @@ BOOL io4_hid_write(io4_hid *device, const uint8_t report[64], DWORD timeout_ms)
 {
     (void)timeout_ms;
     CHECK(device == &board);
+    if (InterlockedCompareExchange(&failures_left, 0, 0) > 0) {
+        InterlockedDecrement(&failures_left);
+        SetLastError(ERROR_WRITE_FAULT);
+        return FALSE;
+    }
     AcquireSRWLockExclusive(&bus);
     memcpy(output, report, 64);
     InterlockedIncrement(&writes);
@@ -93,6 +98,22 @@ static void buttons(uint8_t op, uint8_t left, uint8_t right)
     CHECK(o == op && l == left && r == right);
 }
 
+static void await_gpio(const uint8_t expected[64])
+{
+    ULONGLONG end = GetTickCount64() + 1500;
+    do {
+        CHECK(mu3_io_poll() == S_OK);
+        AcquireSRWLockShared(&bus);
+        int matches = !memcmp(output, expected, sizeof(output));
+        ReleaseSRWLockShared(&bus);
+        if (matches) return;
+        Sleep(5);
+    } while (GetTickCount64() < end);
+    fprintf(stderr, "timed out waiting for GPIO %02x %02x %02x\n",
+            expected[2], expected[3], expected[4]);
+    exit(1);
+}
+
 static void check_exports(const char *path)
 {
     const char *names[] = {"mu3_io_get_api_version", "mu3_io_init", "mu3_io_poll",
@@ -123,12 +144,23 @@ int main(int argc, char **argv)
     buttons(1, 1, 2); /* First report establishes the coin baseline. */
     CHECK(InterlockedCompareExchange(&writes, 0, 0) == 0);
     mu3_io_led_set_colors(1, colors);
-    ULONGLONG end = GetTickCount64() + 1000;
-    while (!InterlockedCompareExchange(&writes, 0, 0) && GetTickCount64() < end) Sleep(5);
     const uint8_t all_buttons_lit[64] = {0x10, 4, 0xff, 0xff, 0xc0};
-    AcquireSRWLockShared(&bus);
-    CHECK(!memcmp(output, all_buttons_lit, sizeof(output)));
-    ReleaseSRWLockShared(&bus);
+    await_gpio(all_buttons_lit);
+
+    /* The board's startup animation can overwrite a steady game color. */
+    AcquireSRWLockExclusive(&bus);
+    memset(output, 0, sizeof(output));
+    ReleaseSRWLockExclusive(&bus);
+    await_gpio(all_buttons_lit);
+    memset(colors, 0, 18);
+    mu3_io_led_set_colors(1, colors);
+    const uint8_t all_buttons_off[64] = {0x10, 4};
+    await_gpio(all_buttons_off);
+    colors[0] = 0xff;
+    mu3_io_led_set_colors(1, colors);
+    const uint8_t left_a_red[64] = {0x10, 4, 0x80};
+    await_gpio(left_a_red);
+    mu3_io_led_set_colors(1, colors);
 
     physical(ONLINE, 0xfffe, 0x00); /* Two coins across counter wrap. */
     await_lever(-32767);
@@ -138,6 +170,13 @@ int main(int argc, char **argv)
     CHECK(mu3_io_poll() == S_OK); buttons(5, 1, 2);
     CHECK(mu3_io_poll() == S_OK); buttons(1, 1, 2);
     CHECK(mu3_io_poll() == S_OK); buttons(1, 1, 2);
+
+    /* Input still works on every reopen while three consecutive writes fail. */
+    InterlockedExchange(&failures_left, 3);
+    memset(colors, 0, 18);
+    mu3_io_led_set_colors(1, colors);
+    await_gpio(all_buttons_off);
+    CHECK(InterlockedCompareExchange(&failures_left, 0, 0) == 0);
 
     physical(OFFLINE, 0, 0);
     await_lever(0);
